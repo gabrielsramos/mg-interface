@@ -114,6 +114,7 @@ pub fn validate_project(path: PathBuf) -> Result<PathBuf, String> {
 
 impl LaunchSpec {
     fn command(&self, mode: PlayMode) -> Result<Command, String> {
+        let project_dir = self.project.parent().ok_or("Project has no parent")?;
         let mut command = Command::new("dotnet");
         if mode == PlayMode::HotReload {
             command
@@ -129,7 +130,9 @@ impl LaunchSpec {
             .arg("Debug")
             .arg("--")
             .args(&self.args)
-            .current_dir(self.project.parent().ok_or("Project has no parent")?);
+            // Lets game-side tools (mgcore.IO.ProjectPaths) find the source project.
+            .env("MG_INTERFACE_PROJECT_DIR", project_dir)
+            .current_dir(project_dir);
         Ok(command)
     }
 }
@@ -270,6 +273,8 @@ mod console_tests {
                 "--example"
             ]
         );
+        assert!(command.get_envs().any(|(key, value)| key == "MG_INTERFACE_PROJECT_DIR"
+            && value == Some(std::path::Path::new("game").as_os_str())));
     }
 
     #[test]

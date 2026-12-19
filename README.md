@@ -16,7 +16,7 @@ Open Project uses GPUI's asynchronous native file picker; choose the game's `.cs
 
 The ten most recent projects persist in `%APPDATA%\mg-interface\recent-projects.json`. Missing projects are marked unavailable; invalid selections leave the launcher open. The Console panel below the game viewport displays build output, game stdout/stderr, and lifecycle messages. The search field filters messages and timestamps as you type using case-insensitive fuzzy matching; clear it or press Escape to show all logs. Each message has a local HH:MM:SS timestamp on the left and a separator line; a draggable scrollbar appears on the right. It follows new output and retains the latest 200 messages during a run, clears when the game stops, and starts fresh on Play; process output is also mirrored to the terminal. Stop is termination; pause is not implemented.
 
-The game remains an independent MonoGame project. The shared runner prepares `dotnet run --project <project> --configuration Debug`, using the project directory as its working directory. No game-side integration is needed:
+The game remains an independent MonoGame project. The shared runner prepares `dotnet run --project <project> --configuration Debug`, using the project directory as its working directory. It also sets `MG_INTERFACE_PROJECT_DIR` to that directory, so game-side tools such as `mgcore.IO.ProjectPaths` can find the source project. No game-side integration is needed:
 
 ```powershell
 dotnet run --project C:\path\to\your\game.csproj
