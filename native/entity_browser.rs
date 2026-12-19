@@ -110,6 +110,7 @@ impl EntityBrowser {
             ("color", "Color"),
             ("sourceRectangle", "Source rectangle"),
             ("origin", "Origin"),
+            ("scale", "Scale"),
             ("effects", "Sprite effects"),
             ("layerDepth", "Layer depth"),
             ("texture", "Texture"),
@@ -153,7 +154,7 @@ mod tests {
             "version":1, "type":"sceneSnapshot", "sequence":sequence,
             "worldRoots":["root"], "uiRoots":["ui"], "worldTransform":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],
             "entities":[{"id":"root", "name":"Grid", "children":["child"]},
-                {"id":"child", "parentId":"root", "children":[], "position":{"x":sequence,"y":3}},
+                {"id":"child", "parentId":"root", "children":[], "position":{"x":sequence,"y":3}, "scale":{"x":2.0,"y":0.5}},
                 {"id":"ui", "name":"HUD", "children":[]}]
         })).unwrap()) }
     }
@@ -180,6 +181,12 @@ mod tests {
                 .properties()
                 .iter()
                 .any(|(k, v)| k == "Local position" && v.contains("x: 2"))
+        );
+        assert!(
+            browser
+                .properties()
+                .iter()
+                .any(|(k, v)| k == "Scale" && v == "x: 2.0, y: 0.5")
         );
         let mut removed = state(3);
         removed.snapshot.as_mut().unwrap().entities.remove(1);
