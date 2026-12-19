@@ -1,6 +1,10 @@
-//! Platform-independent version 1 inspection protocol and session lifecycle.
+//! Platform-independent inspection protocol and session lifecycle.
 #![allow(dead_code)]
 use serde::Deserialize;
+
+/// Version 2: debug windows carry their own revision, so one window can be rebuilt without
+/// invalidating clicks in the others. Game and interface must use the same version.
+pub const PROTOCOL_VERSION: u64 = 2;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -35,6 +39,11 @@ impl DebugElement {
 pub struct DebugWindow {
     pub id: String,
     pub title: String,
+    /// Changes whenever this window is rebuilt; commands must echo it.
+    pub revision: u64,
+    /// Rebuilt by the game after its own controls fire or on request.
+    #[serde(default)]
+    pub dynamic: bool,
     pub elements: Vec<DebugElement>,
 }
 impl DebugWindow {
@@ -44,6 +53,7 @@ impl DebugWindow {
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct DebugWindows {
+    /// Changes only when windows are discovered; each window has its own revision.
     pub revision: u64,
     pub windows: Vec<DebugWindow>,
     pub errors: Vec<String>,
@@ -97,13 +107,13 @@ impl InspectionSession {
         if !state.connected
             || state.checkbox_waiting()
             || state.windows.as_ref().is_none_or(|catalog| {
-                catalog.revision != revision
-                    || !catalog.windows.iter().any(|window| {
-                        window.id == window_id
-                            && window.element(control_id).is_some_and(|element| {
-                                element.element_type == "checkbox" && element.value.is_some()
-                            })
-                    })
+                !catalog.windows.iter().any(|window| {
+                    window.id == window_id
+                        && window.revision == revision
+                        && window.element(control_id).is_some_and(|element| {
+                            element.element_type == "checkbox" && element.value.is_some()
+                        })
+                })
             })
         {
             return false;
@@ -123,13 +133,13 @@ impl InspectionSession {
         let state = self.state.lock().unwrap();
         if !state.connected
             || state.windows.as_ref().is_none_or(|catalog| {
-                catalog.revision != revision
-                    || !catalog.windows.iter().any(|window| {
-                        window.id == window_id
-                            && window
-                                .element(control_id)
-                                .is_some_and(|element| element.element_type == "button")
-                    })
+                !catalog.windows.iter().any(|window| {
+                    window.id == window_id
+                        && window.revision == revision
+                        && window
+                            .element(control_id)
+                            .is_some_and(|element| element.element_type == "button")
+                })
             })
         {
             return false;
@@ -195,7 +205,7 @@ impl InspectionSession {
 }
 fn button_command(revision: u64, window_id: &str, control_id: &str) -> Option<Vec<u8>> {
     let mut bytes = serde_json::to_vec(&serde_json::json!({
-        "version": 1, "type": "invokeDebugButton", "revision": revision,
+        "version": PROTOCOL_VERSION, "type": "invokeDebugButton", "revision": revision,
         "windowId": window_id, "controlId": control_id
     }))
     .ok()?;
@@ -209,7 +219,7 @@ fn checkbox_command(
     value: bool,
 ) -> Option<Vec<u8>> {
     let mut bytes = serde_json::to_vec(&serde_json::json!({
-        "version": 1, "type": "setDebugCheckbox", "revision": revision,
+        "version": PROTOCOL_VERSION, "type": "setDebugCheckbox", "revision": revision,
         "windowId": window_id, "controlId": control_id, "value": value
     }))
     .ok()?;
@@ -226,7 +236,7 @@ impl Drop for InspectionSession {
 }
 fn parse_frame(bytes: &[u8]) -> Result<SceneSnapshot, String> {
     let snapshot: SceneSnapshot = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    if snapshot.version != 1 || snapshot.message_type != "sceneSnapshot" {
+    if u64::from(snapshot.version) != PROTOCOL_VERSION || snapshot.message_type != "sceneSnapshot" {
         return Err("Unsupported inspection protocol".into());
     }
     Ok(snapshot)
@@ -237,7 +247,7 @@ enum InspectionMessage {
 }
 fn parse_message(bytes: &[u8]) -> Result<InspectionMessage, String> {
     let header: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    if header["version"].as_u64() != Some(1) {
+    if header["version"].as_u64() != Some(PROTOCOL_VERSION) {
         return Err("Unsupported inspection protocol".into());
     }
     match header["type"].as_str() {
@@ -289,7 +299,7 @@ fn receive(
                 if sent_revision != Some(desired.0) {
                     command_is_selection = true;
                     command = serde_json::to_vec(&serde_json::json!({
-                        "version": 1, "type": "selectEntity", "entityId": desired.1
+                        "version": PROTOCOL_VERSION, "type": "selectEntity", "entityId": desired.1
                     }))
                     .unwrap();
                     command.push(b'\n');
@@ -298,7 +308,11 @@ fn receive(
                 } else if load_pending {
                     load_pending = false;
                     command_is_selection = false;
-                    command = b"{\"version\":1,\"type\":\"loadDebugWindows\"}\n".to_vec();
+                    command = serde_json::to_vec(&serde_json::json!({
+                        "version": PROTOCOL_VERSION, "type": "loadDebugWindows"
+                    }))
+                    .unwrap();
+                    command.push(b'\n');
                     command_offset = 0;
                 } else if let Some(action) = actions.lock().unwrap().pop_front() {
                     command_is_selection = false;
@@ -383,13 +397,15 @@ fn receive(
 mod tests {
     use super::*;
     #[test]
-    fn button_queue_checks_catalog_revision_and_capacity() {
+    fn button_queue_checks_window_revision_and_capacity() {
         let catalog = DebugWindows {
-            revision: 7,
+            revision: 1,
             errors: vec![],
             windows: vec![DebugWindow {
                 id: "game".into(),
                 title: "Game".into(),
+                revision: 7,
+                dynamic: false,
                 elements: vec![DebugElement {
                     id: "go".into(),
                     element_type: "button".into(),
@@ -432,7 +448,7 @@ mod tests {
     #[test]
     fn checkbox_queue_waits_for_confirmation_and_rejects_wrong_controls() {
         let catalog: DebugWindows = serde_json::from_value(serde_json::json!({
-            "revision":1,"errors":[],"windows":[{"id":"game","title":"Game","elements":[{"id":"row","type":"row","text":"","gap":8,"children":[
+            "revision":1,"errors":[],"windows":[{"id":"game","title":"Game","revision":1,"elements":[{"id":"row","type":"row","text":"","gap":8,"children":[
                 {"id":"check","type":"checkbox","text":"Enabled","value":false},
                 {"id":"divider","type":"separator","text":""}]}]}]
         }))
@@ -469,8 +485,8 @@ mod tests {
     #[test]
     fn nested_rows_preserve_text_style_spacing_and_button_lookup() {
         let frame = serde_json::to_vec(&serde_json::json!({
-            "version":1,"type":"debugWindows","revision":1,"errors":[],
-            "windows":[{"id":"game","title":"Game","elements":[
+            "version":2,"type":"debugWindows","revision":1,"errors":[],
+            "windows":[{"id":"game","title":"Game","revision":1,"elements":[
                 {"id":"heading","type":"label","text":"Title","fontSize":20,"color":"#F4C95D"},
                 {"id":"spacer","type":"space","text":"","size":12},
                 {"id":"row","type":"row","text":"","gap":8,"children":[
@@ -493,28 +509,30 @@ mod tests {
     }
     #[test]
     fn parses_window_catalog_and_rejects_invalid_frames() {
-        let frame = br#"{"version":1,"type":"debugWindows","revision":2,"windows":[{"id":"Gameplay","title":"Gameplay","elements":[{"id":"hello","type":"label","text":"Hello"},{"id":"go","type":"button","text":"Go"}]}],"errors":[]}"#;
+        let frame = br#"{"version":2,"type":"debugWindows","revision":2,"windows":[{"id":"Gameplay","title":"Gameplay","revision":5,"dynamic":true,"elements":[{"id":"hello","type":"label","text":"Hello"},{"id":"go","type":"button","text":"Go"}]}],"errors":[]}"#;
         let InspectionMessage::Windows(catalog) = parse_message(frame).unwrap() else {
             panic!("Expected window catalog");
         };
         assert_eq!(catalog.revision, 2);
+        assert_eq!(catalog.windows[0].revision, 5);
+        assert!(catalog.windows[0].dynamic);
         assert_eq!(catalog.windows[0].elements[1].element_type, "button");
-        assert!(parse_message(br#"{"version":1,"type":"debugWindows"}"#).is_err());
+        assert!(parse_message(br#"{"version":2,"type":"debugWindows"}"#).is_err());
         assert!(
             parse_message(
-                br#"{"version":2,"type":"debugWindows","revision":1,"windows":[],"errors":[]}"#
+                br#"{"version":1,"type":"debugWindows","revision":1,"windows":[],"errors":[]}"#
             )
             .is_err()
         );
-        assert!(parse_message(br#"{"version":1,"type":"unknown"}"#).is_err());
+        assert!(parse_message(br#"{"version":2,"type":"unknown"}"#).is_err());
     }
     #[test]
     fn accepts_empty_scene_and_rejects_unknown_protocol() {
-        let frame = br#"{"version":1,"type":"sceneSnapshot","sequence":1,"worldRoots":[],"uiRoots":[],"worldTransform":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"entities":[]}"#;
+        let frame = br#"{"version":2,"type":"sceneSnapshot","sequence":1,"worldRoots":[],"uiRoots":[],"worldTransform":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"entities":[]}"#;
         assert!(parse_frame(frame).unwrap().entities.is_empty());
         let invalid = String::from_utf8(frame.to_vec())
             .unwrap()
-            .replace("\"version\":1", "\"version\":2");
+            .replace("\"version\":2", "\"version\":1");
         assert!(parse_frame(invalid.as_bytes()).is_err());
         assert!(parse_frame(b"{}").is_err());
     }

@@ -72,7 +72,7 @@ capture their arguments; DrawScene automatically publishes the registered scene.
 
 ## Protocol and lifecycle
 
-Version 1 uses UTF-8 JSON followed by newline, with a maximum frame size of 8 MiB.
+Version 2 uses UTF-8 JSON followed by newline, with a maximum frame size of 8 MiB.
 Each full sceneSnapshot includes sequence, ordered worldRoots/uiRoots, a 16-number
 worldTransform (M11 through M44), and a flat ordered entity array. Each entity has
 id, parentId, name, pass, children, position, worldPosition, color, sourceRectangle,
@@ -113,7 +113,7 @@ Both halves scroll independently; theme colors and typography apply live.
 Clicking an entity sends a UTF-8 newline-delimited command on the same pipe:
 
 ```json
-{"version":1,"type":"selectEntity","entityId":"entity-guid"}
+{"version":2,"type":"selectEntity","entityId":"entity-guid"}
 ```
 
 Use a null entityId to clear selection. Command frames are bounded to 4 KiB;
@@ -144,7 +144,7 @@ Launch through `mgcore.GameHost.Run(game)` to enable debug-window requests.
 After Play, the interface automatically sends this command once per connection:
 
 ```json
-{"version":1,"type":"loadDebugWindows"}
+{"version":2,"type":"loadDebugWindows"}
 ```
 
 The host queues discovery on the game thread. It scans the game's assembly for
@@ -157,7 +157,7 @@ window. Callbacks stay in C#.
 The response is a newline-delimited JSON frame on the same duplex pipe:
 
 ```json
-{"version":1,"type":"debugWindows","revision":1,"windows":[{"id":"ChuzzleClone.GameplayDebugWindow","title":"Gameplay","elements":[{"id":"game","type":"label","text":"Running: Chuzzle Clone"},{"id":"hello","type":"button","text":"Write test message"}]}],"errors":[]}
+{"version":2,"type":"debugWindows","revision":1,"windows":[{"id":"ChuzzleClone.GameplayDebugWindow","title":"Gameplay","revision":1,"dynamic":false,"elements":[{"id":"game","type":"label","text":"Running: Chuzzle Clone"},{"id":"hello","type":"button","text":"Write test message"}]}],"errors":[]}
 ```
 
 The interface stores the catalog and logs the count, titles, and individual
@@ -178,7 +178,7 @@ Discovery errors appear in both the sidebar and console.
 Clicking a button sends:
 
 ```json
-{"version":1,"type":"invokeDebugButton","revision":1,"windowId":"ChuzzleClone.GameplayDebugWindow","controlId":"hello"}
+{"version":2,"type":"invokeDebugButton","revision":1,"windowId":"ChuzzleClone.GameplayDebugWindow","controlId":"hello"}
 ```
 
 Button commands are bounded to 4 KiB, with at most 256 queued in the interface.
@@ -200,7 +200,7 @@ A separator has type `separator`. A checkbox has type `checkbox` and a boolean
 `value` in its schema. Changing a checkbox sends:
 
 ```json
-{"version":1,"type":"setDebugCheckbox","revision":1,"windowId":"ChuzzleClone.GameplayDebugWindow","controlId":"verbose","value":true}
+{"version":2,"type":"setDebugCheckbox","revision":1,"windowId":"ChuzzleClone.GameplayDebugWindow","controlId":"verbose","value":true}
 ```
 
 The callback runs on Update. On success, the cached control value changes and
@@ -222,6 +222,39 @@ Test Play (expect `Debug windows loaded: 1 found (Gameplay)`), open the dropdown
 the console). Then check entity selection, Stop, and
 Play again. The public authoring API, discovery, callbacks, and transport are
 all Debug-only and absent from Release assemblies.
+
+### Revisions and dynamic windows
+
+Protocol version 2 gives each window its own `revision`. Button and checkbox
+commands carry the revision of the window they came from, and the game rejects
+a command whose window has been rebuilt since. Rebuilding one window therefore
+never invalidates clicks in another. The catalog's top-level `revision` changes
+only when windows are discovered; the interface logs "Debug windows loaded"
+only then.
+
+Mark a window `[DebugWindow("Title", Dynamic = true)]` to rebuild it while the
+game runs. A dynamic window is rebuilt and resent right after one of its own
+controls runs, and whenever game code calls `context.Refresh<T>()`:
+
+```csharp
+[DebugWindow("Status", Dynamic = true)]
+public sealed class StatusWindow : IDebugWindow
+{
+    public void Build(DebugWindowBuilder ui, DebugContext context) =>
+        ui.Label("scene", $"Active scene: {context.GetGame<Game1>().Scenes.Active?.Name}");
+}
+
+// Elsewhere, on any thread:
+context.Refresh<StatusWindow>();
+```
+
+Refresh requests are combined and applied on Update, at most 20 times per second.
+Calling `Refresh` for a window that is not dynamic throws; before the windows are
+loaded or after the session ends it does nothing. The window instance is kept
+for the whole run, so fields hold state between builds. If a rebuild throws, the
+last good version stays visible and the error is shown in the sidebar and console
+until a later rebuild succeeds. Non-dynamic windows behave as before: built once
+per run, with checkbox values updated in place.
 
 ### Text styling and layout
 

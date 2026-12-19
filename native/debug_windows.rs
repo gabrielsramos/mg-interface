@@ -43,6 +43,8 @@ mod tests {
                 .map(|id| DebugWindow {
                     id: (*id).into(),
                     title: (*id).into(),
+                    revision: 1,
+                    dynamic: false,
                     elements: vec![],
                 })
                 .collect(),

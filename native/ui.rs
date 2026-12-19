@@ -638,14 +638,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(10.));
-        if let (Some(catalog), Some(window)) = (
-            &self.debug_windows.catalog,
-            self.debug_windows.selected_window(),
-        ) {
+        if let Some(window) = self.debug_windows.selected_window() {
             for element in &window.elements {
                 content = content.child(self.debug_element(
                     element,
-                    (&window.id, catalog.revision),
+                    (&window.id, window.revision),
                     &inspection,
                     theme,
                     cx,
