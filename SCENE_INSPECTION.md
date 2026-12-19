@@ -76,7 +76,9 @@ Version 1 uses UTF-8 JSON followed by newline, with a maximum frame size of 8 Mi
 Each full sceneSnapshot includes sequence, ordered worldRoots/uiRoots, a 16-number
 worldTransform (M11 through M44), and a flat ordered entity array. Each entity has
 id, parentId, name, pass, children, position, worldPosition, color, sourceRectangle,
-origin, scale, effects, layerDepth, tags, and nullable texture metadata (name/dimensions).
+origin, scale, effects, layerDepth, tags, components (component key to its JSON
+value; unserializable values are reported as a string), and nullable texture
+metadata (name/dimensions).
 Texture pixels and graphics resources are not serialized.
 
 Publishing is throttled to 100 ms by default and skipped without a connection.
@@ -100,7 +102,7 @@ fallback. The total includes descendants and textureless containers.
 
 The read-only inspector shows name, ID, parent, render pass, local/world position,
 color, source rectangle, origin, scale, sprite effects, layer depth, texture
-metadata, and tags. Selection and collapsed branches survive snapshot updates. Removed
+metadata, tags, and components. Selection and collapsed branches survive snapshot updates. Removed
 entities lose selection; disconnect, Stop, and replay clear old state. The sidebar
 contains only hierarchy in the top half and selected-entity properties in the
 bottom half, separated by a divider. The bottom half stays blank until selection.

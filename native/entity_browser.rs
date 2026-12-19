@@ -115,6 +115,7 @@ impl EntityBrowser {
             ("layerDepth", "Layer depth"),
             ("texture", "Texture"),
             ("tags", "Tags"),
+            ("components", "Components"),
         ] {
             let value = &entity[key];
             let text = if value.is_null() {
@@ -154,7 +155,8 @@ mod tests {
             "version":1, "type":"sceneSnapshot", "sequence":sequence,
             "worldRoots":["root"], "uiRoots":["ui"], "worldTransform":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],
             "entities":[{"id":"root", "name":"Grid", "children":["child"]},
-                {"id":"child", "parentId":"root", "children":[], "position":{"x":sequence,"y":3}, "scale":{"x":2.0,"y":0.5}},
+                {"id":"child", "parentId":"root", "children":[], "position":{"x":sequence,"y":3}, "scale":{"x":2.0,"y":0.5},
+                    "components":{"game.cell":{"Row":1}}},
                 {"id":"ui", "name":"HUD", "children":[]}]
         })).unwrap()) }
     }
@@ -187,6 +189,12 @@ mod tests {
                 .properties()
                 .iter()
                 .any(|(k, v)| k == "Scale" && v == "x: 2.0, y: 0.5")
+        );
+        assert!(
+            browser
+                .properties()
+                .iter()
+                .any(|(k, v)| k == "Components" && v == r#"game.cell: {"Row":1}"#)
         );
         let mut removed = state(3);
         removed.snapshot.as_mut().unwrap().entities.remove(1);

@@ -32,8 +32,13 @@ pub fn prepare_viewport(host: HWND) -> Result<(), String> {
         if GetWindowLongPtrW(host, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP as isize != 0 {
             return Err("GPUI compositor is incompatible with the native viewport".into());
         }
+        // This runs on every workspace tick. Rewriting the style sends synchronous style-change
+        // messages through the input queue shared with the embedded game, which can disturb its
+        // mouse focus, so write it only when the flag is missing.
         let style = GetWindowLongPtrW(host, GWL_STYLE);
-        SetWindowLongPtrW(host, GWL_STYLE, style | WS_CLIPCHILDREN as isize);
+        if style & WS_CLIPCHILDREN as isize == 0 {
+            SetWindowLongPtrW(host, GWL_STYLE, style | WS_CLIPCHILDREN as isize);
+        }
     }
     Ok(())
 }
