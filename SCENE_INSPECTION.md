@@ -256,6 +256,37 @@ last good version stays visible and the error is shown in the sidebar and consol
 until a later rebuild succeeds. Non-dynamic windows behave as before: built once
 per run, with checkbox values updated in place.
 
+### Text, number and select controls
+
+```csharp
+ui.TextInput("name", "Name", _name, text => _name = text, placeholder: "Entity name", maxLength: 32);
+ui.IntInput("tiles-x", "Tiles in X", _tilesX, value => _tilesX = value, min: 1, max: 64);
+ui.NumberInput("speed", "Speed", _speed, value => _speed = value, min: 0, max: 5, step: 0.25);
+ui.Select("texture", "Texture", textureNames, _selected, index => _selected = index);
+```
+
+- **TextInput** (`textInput`: `textValue`, `placeholder`, `maxLength`; at most
+  512) sends its text when Enter is pressed or the field loses focus. Escape
+  restores the confirmed text. The field never accepts more than `maxLength`.
+- **NumberInput / IntInput** (`numberInput`: `number`, `min`, `max`, `step`,
+  `integer`) shows a text field between - and + step buttons. Typed values are
+  sent on Enter or focus loss; text that is not a number is reverted and logged.
+- **Select** (`select`: `options`, `selected`, -1 for none) shows the current
+  option; clicking opens the list.
+
+The game validates every value before the callback runs: numbers are clamped to
+min/max and rounded for IntInput, a select index must be in range, and text must
+fit `maxLength`. Invalid values are rejected and logged. Like checkboxes, these
+controls wait for the game's confirmation before taking another change. In a
+dynamic window a change rebuilds the window; otherwise the cached value updates
+in place. Commands mirror `setDebugCheckbox`, with a typed `value`:
+
+```json
+{"version":2,"type":"setDebugText","revision":4,"windowId":"Game.Window","controlId":"name","value":"Rock"}
+{"version":2,"type":"setDebugNumber","revision":4,"windowId":"Game.Window","controlId":"speed","value":1.75}
+{"version":2,"type":"setDebugSelect","revision":4,"windowId":"Game.Window","controlId":"texture","value":2}
+```
+
 ### Text styling and layout
 
 Labels, buttons, and checkboxes accept optional `fontSize` and `color` arguments.

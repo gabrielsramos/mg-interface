@@ -4,13 +4,17 @@ use crate::{
     log_search::fuzzy_match,
     platform::{Viewport, ViewportBounds, ViewportState, WindowsSupervisor},
     recent_projects::RecentProjects,
-    runtime::{GameRunner, LaunchSpec, LogEntry, PlayMode},
-    search_input::{SearchChanged, SearchInput},
+    runtime::{
+        GameRunner, LaunchSpec, LogEntry, PlayMode,
+        inspection::{DebugElement, InspectionState},
+    },
+    search_input::{InputCancelled, SearchChanged, SearchInput},
     theme::{ThemeStore, styles::ThemeStyled},
 };
 use gpui::{prelude::*, *};
 use std::{
     cell::Cell,
+    collections::HashMap,
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
@@ -216,6 +220,12 @@ struct Workspace {
     debug_windows: DebugWindowBrowser,
     windows_dropdown_open: bool,
     debug_window_scroll: ScrollHandle,
+    /// Text fields for textInput/numberInput controls, keyed by (window ID, control ID).
+    debug_inputs: HashMap<(String, String), Entity<SearchInput>>,
+    /// The debug input focused at the last tick; losing focus sends its text.
+    focused_input: Option<(String, String)>,
+    /// The select control whose option list is open.
+    open_select: Option<(String, String)>,
     search: Entity<SearchInput>,
     console_scroll: ScrollHandle,
     hierarchy_scroll: ScrollHandle,
@@ -274,6 +284,9 @@ impl Workspace {
             debug_windows: DebugWindowBrowser::default(),
             windows_dropdown_open: false,
             debug_window_scroll: ScrollHandle::new(),
+            debug_inputs: HashMap::new(),
+            focused_input: None,
+            open_select: None,
             search,
             console_scroll: ScrollHandle::new(),
             hierarchy_scroll: ScrollHandle::new(),
@@ -412,6 +425,7 @@ impl Workspace {
         if !inspection.connected {
             self.windows_dropdown_open = false;
         }
+        self.sync_debug_inputs(&inspection, window, cx);
         self.entities.update(inspection);
         self.runner.select_entity(self.entities.selected.as_deref());
         if let Some(output) = self.runner.log.take_changed() {
@@ -431,6 +445,162 @@ impl Workspace {
         self.debug_windows.update(None);
         self.windows_dropdown_open = false;
         self.debug_window_scroll.set_offset(point(px(0.), px(0.)));
+        self.debug_inputs.clear();
+        self.focused_input = None;
+        self.open_select = None;
+    }
+
+    /// The control's window revision and current definition.
+    fn find_control(&self, key: &(String, String)) -> Option<(u64, DebugElement)> {
+        let window = self
+            .debug_windows
+            .catalog
+            .as_ref()?
+            .windows
+            .iter()
+            .find(|window| window.id == key.0)?;
+        Some((window.revision, window.element(&key.1)?.clone()))
+    }
+
+    /// Keeps one text field per textInput/numberInput, sends a field's text when it loses
+    /// focus, and shows the game's confirmed value in fields that are not being edited.
+    fn sync_debug_inputs(
+        &mut self,
+        inspection: &InspectionState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Send first, so a field that just lost focus is not overwritten by the old value.
+        let focused = self
+            .debug_inputs
+            .iter()
+            .find(|(_, input)| input.read(cx).is_focused(window))
+            .map(|(key, _)| key.clone());
+        if self.focused_input != focused {
+            if let Some(previous) = self.focused_input.take() {
+                self.commit_debug_input(&previous, cx);
+            }
+            self.focused_input = focused;
+        }
+
+        let mut wanted = Vec::new();
+        if let Some(catalog) = &self.debug_windows.catalog {
+            for debug_window in &catalog.windows {
+                collect_inputs(&debug_window.id, &debug_window.elements, &mut wanted);
+            }
+        }
+        self.debug_inputs
+            .retain(|key, _| wanted.iter().any(|(wanted_key, _)| wanted_key == key));
+        if self
+            .open_select
+            .as_ref()
+            .is_some_and(|key| self.find_control(key).is_none())
+        {
+            self.open_select = None;
+        }
+        for (key, element) in wanted {
+            let existing = self.debug_inputs.get(&key).cloned();
+            let input = match existing {
+                Some(input) => input,
+                None => {
+                    let theme = self.theme.clone();
+                    let placeholder = element.placeholder.clone();
+                    let max_length = if element.element_type == "textInput" {
+                        element.max_length
+                    } else {
+                        Some(32)
+                    };
+                    let input = cx.new(|cx| {
+                        SearchInput::new_debug_input(theme, placeholder.as_deref(), max_length, cx)
+                    });
+                    let cancel_key = key.clone();
+                    cx.subscribe(&input, move |view, input, _: &InputCancelled, cx| {
+                        if let Some((_, element)) = view.find_control(&cancel_key) {
+                            let text = confirmed_text(&element);
+                            input.update(cx, |input, cx| input.set_text(&text, cx));
+                        }
+                    })
+                    .detach();
+                    self.debug_inputs.insert(key.clone(), input.clone());
+                    input
+                }
+            };
+            // Leave a field alone while it is edited or its value awaits confirmation.
+            if !inspection.value_waiting() {
+                let text = confirmed_text(&element);
+                input.update(cx, |input, cx| {
+                    if !input.is_focused(window) {
+                        input.set_text(&text, cx);
+                    }
+                });
+            }
+        }
+    }
+
+    fn commit_debug_input(&mut self, key: &(String, String), cx: &mut Context<Self>) {
+        let (Some(input), Some((revision, element))) =
+            (self.debug_inputs.get(key).cloned(), self.find_control(key))
+        else {
+            return;
+        };
+        let text = input.read(cx).query().to_owned();
+        let value = match element.element_type.as_str() {
+            "textInput" if element.text_value.as_deref() != Some(text.as_str()) => {
+                Some(serde_json::Value::String(text))
+            }
+            "numberInput" if text.trim() != element.number_text() => {
+                match text.trim().parse::<f64>() {
+                    Ok(number) if number.is_finite() => {
+                        Some(serde_json::json!(element.clamp_number(number)))
+                    }
+                    _ => {
+                        self.runner
+                            .log
+                            .push(format!("\"{}\" is not a number.", text.trim()));
+                        None
+                    }
+                }
+            }
+            _ => return,
+        };
+        let sent = match value {
+            Some(value) => {
+                let sent = self
+                    .runner
+                    .set_debug_value(revision, &key.0, &key.1, value);
+                if !sent {
+                    self.runner
+                        .log
+                        .push("Debug value unavailable: wait for the game or replay it.");
+                }
+                sent
+            }
+            None => false,
+        };
+        if !sent {
+            let confirmed = confirmed_text(&element);
+            input.update(cx, |input, cx| input.set_text(&confirmed, cx));
+        }
+        cx.notify();
+    }
+
+    /// Sends a value from a step button or select option, logging when the game cannot take it.
+    fn send_debug_value(
+        &mut self,
+        revision: u64,
+        key: &(String, String),
+        value: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .runner
+            .set_debug_value(revision, &key.0, &key.1, value)
+        {
+            self.runner
+                .log
+                .push("Debug value unavailable: wait for the game or replay it.");
+        }
+        cx.notify();
     }
 
     fn debug_element(
@@ -462,7 +632,7 @@ impl Workspace {
                 let control_id = element.id.clone();
                 let value = element.value.unwrap_or(false);
                 let enabled = inspection.connected
-                    && !inspection.checkbox_waiting()
+                    && !inspection.value_waiting_visibly()
                     && element.value.is_some();
                 // Only the checkbox indicator and label are interactive; no button surface.
                 div().child(
@@ -501,6 +671,10 @@ impl Workspace {
                         )
                         .child(element.text.clone())
                         .on_click(cx.listener(move |view, _, _, cx| {
+                            // A change still awaiting confirmation: ignore the click quietly.
+                            if view.runner.inspection_state().value_waiting() {
+                                return;
+                            }
                             if enabled
                                 && !view.runner.set_debug_checkbox(
                                     revision,
@@ -517,6 +691,60 @@ impl Workspace {
                         })),
                 )
             }
+            "textInput" | "numberInput" | "select" => {
+                let key = (window_id.to_owned(), element.id.clone());
+                // Look disabled only for a slow confirmation; clicks during a short one are ignored.
+                let enabled = inspection.connected && !inspection.value_waiting_visibly();
+                let field = match self.debug_inputs.get(&key) {
+                    Some(input) => div()
+                        .w_full()
+                        .when(!enabled, |view| view.opacity(0.5))
+                        .child(input.clone()),
+                    None => div().small_style(theme).child("..."),
+                };
+                let control = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().small_style(theme).child(element.text.clone()));
+                match element.element_type.as_str() {
+                    "textInput" => control.child(field),
+                    "numberInput" => {
+                        let current = element.number.unwrap_or(0.);
+                        let step = element.step.unwrap_or(1.);
+                        control.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(self.step_button(
+                                    "-",
+                                    &key,
+                                    revision,
+                                    current,
+                                    element.clamp_number(current - step),
+                                    enabled,
+                                    theme,
+                                    cx,
+                                ))
+                                .child(div().flex_1().min_w(px(0.)).child(field))
+                                .child(self.step_button(
+                                    "+",
+                                    &key,
+                                    revision,
+                                    current,
+                                    element.clamp_number(current + step),
+                                    enabled,
+                                    theme,
+                                    cx,
+                                )),
+                        )
+                    }
+                    _ => control.child(self.select_control(element, key, revision, enabled, theme, cx)),
+                }
+            }
             "button" => {
                 let window_id = window_id.to_owned();
                 let control_id = element.id.clone();
@@ -526,6 +754,7 @@ impl Workspace {
                             "debug-button-{window_id}-{control_id}"
                         )))
                         .button_style(theme, false, inspection.connected)
+                        .press_feedback(theme, false, inspection.connected)
                         .child(element.text.clone())
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if !view
@@ -560,6 +789,108 @@ impl Workspace {
         }
         view.flex_shrink_0()
     }
+    #[allow(clippy::too_many_arguments)]
+    fn step_button(
+        &self,
+        label: &'static str,
+        key: &(String, String),
+        revision: u64,
+        current: f64,
+        next: f64,
+        enabled: bool,
+        theme: &crate::theme::Theme,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let key = key.clone();
+        let active = enabled && next != current;
+        div()
+            .id(SharedString::from(format!(
+                "debug-step-{}-{}-{label}",
+                key.0, key.1
+            )))
+            .button_style(theme, false, active)
+            .press_feedback(theme, false, active)
+            .child(label)
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if active && !view.runner.inspection_state().value_waiting() {
+                    view.send_debug_value(revision, &key, serde_json::json!(next), cx);
+                }
+            }))
+    }
+
+    fn select_control(
+        &self,
+        element: &DebugElement,
+        key: (String, String),
+        revision: u64,
+        enabled: bool,
+        theme: &crate::theme::Theme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let options = element.options.clone().unwrap_or_default();
+        let selected = element
+            .selected
+            .and_then(|index| usize::try_from(index).ok())
+            .filter(|index| *index < options.len());
+        let title = match selected {
+            Some(index) => options[index].clone(),
+            None if options.is_empty() => "No options".into(),
+            None => "Select...".into(),
+        };
+        let can_open = enabled && !options.is_empty();
+        let open = self.open_select.as_ref() == Some(&key);
+        let toggle_key = key.clone();
+        let mut select = div().w_full().flex().flex_col().gap(px(4.)).child(
+            div()
+                .id(SharedString::from(format!("debug-select-{}-{}", key.0, key.1)))
+                .button_style(theme, false, can_open)
+                .press_feedback(theme, false, can_open)
+                .child(format!("{title} ▾"))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if can_open {
+                        view.open_select = if view.open_select.as_ref() == Some(&toggle_key) {
+                            None
+                        } else {
+                            Some(toggle_key.clone())
+                        };
+                        cx.notify();
+                    }
+                })),
+        );
+        if open {
+            for (index, option) in options.iter().enumerate() {
+                let option_key = key.clone();
+                select = select.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "debug-select-{}-{}-{index}",
+                            key.0, key.1
+                        )))
+                        .flex_shrink_0()
+                        .button_style(theme, Some(index) == selected, enabled)
+                        .press_feedback(theme, Some(index) == selected, enabled)
+                        .child(option.clone())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.open_select = None;
+                            if enabled
+                                && Some(index) != selected
+                                && !view.runner.inspection_state().value_waiting()
+                            {
+                                view.send_debug_value(
+                                    revision,
+                                    &option_key,
+                                    serde_json::json!(index),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        select
+    }
+
     fn debug_windows_panel(&self, scale: f32, cx: &mut Context<Self>) -> Div {
         let inspection = self.runner.inspection_state();
         let connected = inspection.connected;
@@ -588,6 +919,7 @@ impl Workspace {
                         .flex_1()
                         .min_w(px(0.))
                         .button_style(theme, false, connected && has_windows)
+                        .press_feedback(theme, false, connected && has_windows)
                         .child(format!("{selected_title} ▾"))
                         .on_click(cx.listener(|view, _, _, cx| {
                             if view.debug_windows.selected_window().is_some() {
@@ -613,6 +945,11 @@ impl Workspace {
                             .id(SharedString::from(format!("window-option-{id}")))
                             .flex_shrink_0()
                             .button_style(
+                                theme,
+                                self.debug_windows.selected.as_ref() == Some(&id),
+                                true,
+                            )
+                            .press_feedback(
                                 theme,
                                 self.debug_windows.selected.as_ref() == Some(&id),
                                 true,
@@ -1170,4 +1507,60 @@ pub fn run() {
         cx.activate(true);
     });
     crate::platform::restore_pointer();
+}
+
+/// Every textInput/numberInput in a window, including those inside rows.
+fn collect_inputs(
+    window_id: &str,
+    elements: &[DebugElement],
+    out: &mut Vec<((String, String), DebugElement)>,
+) {
+    for element in elements {
+        if matches!(element.element_type.as_str(), "textInput" | "numberInput") {
+            out.push(((window_id.to_owned(), element.id.clone()), element.clone()));
+        }
+        if let Some(children) = &element.children {
+            collect_inputs(window_id, children, out);
+        }
+    }
+}
+
+/// The text a field shows for the game's confirmed value.
+fn confirmed_text(element: &DebugElement) -> String {
+    if element.element_type == "numberInput" {
+        element.number_text()
+    } else {
+        element.text_value.clone().unwrap_or_default()
+    }
+}
+
+/// Hover and pressed feedback for clickable controls, derived from the theme's colors so
+/// theme files need no new fields. Disabled controls get none.
+trait PressFeedback: StatefulInteractiveElement + Styled + Sized {
+    fn press_feedback(self, theme: &crate::theme::Theme, primary: bool, enabled: bool) -> Self {
+        if !enabled {
+            return self;
+        }
+        let base = if primary {
+            theme.colors.accent.0
+        } else {
+            theme.colors.secondary.0
+        };
+        let hover = mix_color(base, theme.colors.text.0, 0.12);
+        let pressed = mix_color(base, theme.colors.accent.0, 0.7);
+        self.cursor_pointer()
+            .hover(move |style| style.bg(rgb(hover)))
+            .active(move |style| style.bg(rgb(pressed)))
+    }
+}
+impl PressFeedback for Stateful<Div> {}
+
+/// Blends two 0xRRGGBB colors; `amount` 0 keeps `from`, 1 gives `to`.
+fn mix_color(from: u32, to: u32, amount: f32) -> u32 {
+    let channel = |shift: u32| {
+        let a = ((from >> shift) & 0xFF) as f32;
+        let b = ((to >> shift) & 0xFF) as f32;
+        ((a + (b - a) * amount).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
 }

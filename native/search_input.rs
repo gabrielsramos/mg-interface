@@ -18,8 +18,17 @@ actions!(
         Paste,
         Cut,
         Copy,
+        Submit,
+        Cancel,
     ]
 );
+
+/// Console search filters as you type; a debug input sends its text on Enter or focus loss.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputMode {
+    Search,
+    Commit,
+}
 
 pub struct SearchInput {
     theme: Entity<ThemeStore>,
@@ -32,10 +41,19 @@ pub struct SearchInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    mode: InputMode,
+    /// Longest content in characters, for debug inputs.
+    max_length: Option<usize>,
 }
 
 pub struct SearchChanged;
 impl EventEmitter<SearchChanged> for SearchInput {}
+/// Enter in a debug input; the field has already lost focus.
+pub struct InputSubmitted;
+impl EventEmitter<InputSubmitted> for SearchInput {}
+/// Escape in a debug input; the owner restores the confirmed text.
+pub struct InputCancelled;
+impl EventEmitter<InputCancelled> for SearchInput {}
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -53,6 +71,23 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", End, Some("ConsoleSearch")),
         KeyBinding::new("escape", Clear, Some("ConsoleSearch")),
     ]);
+    // Debug inputs share the editing keys; Enter sends and Escape reverts.
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, Some("DebugInput")),
+        KeyBinding::new("delete", Delete, Some("DebugInput")),
+        KeyBinding::new("left", Left, Some("DebugInput")),
+        KeyBinding::new("right", Right, Some("DebugInput")),
+        KeyBinding::new("shift-left", SelectLeft, Some("DebugInput")),
+        KeyBinding::new("shift-right", SelectRight, Some("DebugInput")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("DebugInput")),
+        KeyBinding::new("ctrl-v", Paste, Some("DebugInput")),
+        KeyBinding::new("ctrl-c", Copy, Some("DebugInput")),
+        KeyBinding::new("ctrl-x", Cut, Some("DebugInput")),
+        KeyBinding::new("home", Home, Some("DebugInput")),
+        KeyBinding::new("end", End, Some("DebugInput")),
+        KeyBinding::new("enter", Submit, Some("DebugInput")),
+        KeyBinding::new("escape", Cancel, Some("DebugInput")),
+    ]);
 }
 impl SearchInput {
     pub fn new(theme: Entity<ThemeStore>, cx: &mut Context<Self>) -> Self {
@@ -68,10 +103,47 @@ impl SearchInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            mode: InputMode::Search,
+            max_length: None,
         }
+    }
+    /// A debug-window field: sends on Enter (see [`InputSubmitted`]) and reverts on Escape.
+    pub fn new_debug_input(
+        theme: Entity<ThemeStore>,
+        placeholder: Option<&str>,
+        max_length: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut input = Self::new(theme, cx);
+        input.placeholder = placeholder.unwrap_or_default().to_owned().into();
+        input.mode = InputMode::Commit;
+        input.max_length = max_length;
+        input
     }
     pub fn query(&self) -> &str {
         &self.content
+    }
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+    /// Replaces the text without emitting change events, leaving the cursor at the end.
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if **self.content == *text {
+            return;
+        }
+        self.content = text.to_owned().into();
+        self.selected_range = self.content.len()..self.content.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+    fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur();
+        cx.emit(InputSubmitted);
+    }
+    fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur();
+        cx.emit(InputCancelled);
     }
     fn clear(&mut self, _: &Clear, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
@@ -326,6 +398,20 @@ impl EntityInputHandler for SearchInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        // Keep debug inputs within their length limit by dropping the excess new text.
+        let limited;
+        let new_text = match self.max_length {
+            Some(max) => {
+                let kept =
+                    self.content.chars().count() - self.content[range.clone()].chars().count();
+                limited = new_text
+                    .chars()
+                    .take(max.saturating_sub(kept))
+                    .collect::<String>();
+                limited.as_str()
+            }
+            None => new_text,
+        };
 
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
@@ -592,7 +678,11 @@ impl Render for SearchInput {
         div()
             .w_full()
             .flex_shrink_0()
-            .key_context("ConsoleSearch")
+            .key_context(if self.mode == InputMode::Commit {
+                "DebugInput"
+            } else {
+                "ConsoleSearch"
+            })
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -608,6 +698,8 @@ impl Render for SearchInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

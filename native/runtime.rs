@@ -169,6 +169,17 @@ impl GameRunner {
             .as_ref()
             .is_some_and(|session| session.set_checkbox(revision, window_id, control_id, value))
     }
+    pub fn set_debug_value(
+        &self,
+        revision: u64,
+        window_id: &str,
+        control_id: &str,
+        value: serde_json::Value,
+    ) -> bool {
+        self.inspection
+            .as_ref()
+            .is_some_and(|session| session.set_value(revision, window_id, control_id, value))
+    }
     pub fn invoke_debug_button(&self, revision: u64, window_id: &str, control_id: &str) -> bool {
         self.inspection
             .as_ref()
